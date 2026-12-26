@@ -1,0 +1,11 @@
+name = "qurayyat-riyadh-transport"
+main = "worker.js"
+compatibility_date = "2026-12-26"
+workers_dev = true
+
+# Free plan only. Set the secret in Cloudflare dashboard (never here):
+# Workers & Pages → qurayyat-riyadh-transport → Settings → Variables and Secrets
+#   SERPAPI_KEY = (Sultan pastes his own key)
+# Optional plain variables:
+#   ALLOWED_ORIGIN = https://darkenfeather3370.github.io
+#   TRAIN_SEARCH_URL / BUS_SEARCH_URL = JSON endpoints if/when available
