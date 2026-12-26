@@ -9,3 +9,5 @@ workers_dev = true
 # Optional plain variables:
 #   ALLOWED_ORIGIN = https://darkenfeather3370.github.io
 #   TRAIN_SEARCH_URL / BUS_SEARCH_URL = JSON endpoints if/when available
+
+# Workers Builds connected: pushes to main deploy worker.js to Cloudflare.
