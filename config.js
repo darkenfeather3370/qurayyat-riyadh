@@ -1,3 +1,1 @@
-// بعد نشر Cloudflare Worker ضع رابطه هنا، مثال:
-// window.WORKER_URL = "https://qurayyat-riyadh.example.workers.dev";
-window.WORKER_URL = "";
+window.WORKER_URL = "https://qurayyat-riyadh-transport.darkenfeather1.workers.dev";
