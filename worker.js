@@ -4556,8 +4556,8 @@ function calculatorIconResponse(size) {
 function cors(env) {
   return {
     "Access-Control-Allow-Origin": env.ALLOWED_ORIGIN || "*",
-    "Access-Control-Allow-Methods": "GET, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
   };
 }
 function json(env, body, status = 200) {
@@ -4706,12 +4706,165 @@ async function searchOfficial(env, mode) {
   });
 }
 
+// ---------- SultanCalc anonymized usage reporting ----------
+// Stores aggregate counters only: no images, problem text, answers, names,
+// accounts, IP addresses, or device identifiers.
+const CALC_REPORT_TOKEN_SHA256 = "faf2dab8930aa0ce4c7885fa20a55c3347ee3a306f3c9a74e211a24a455f093d";
+const CALC_DAILY_CAP = 200;
+const CALC_EST_COST_SAR_PER_AI_ATTEMPT = 0.03;
+
+export class CalcUsageStats {
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS usage_daily (
+      day TEXT NOT NULL, source TEXT NOT NULL, outcome TEXT NOT NULL,
+      reason TEXT NOT NULL, method TEXT NOT NULL,
+      operations INTEGER NOT NULL DEFAULT 0, problems INTEGER NOT NULL DEFAULT 0,
+      multi_operations INTEGER NOT NULL DEFAULT 0, ai_attempts INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(day, source, outcome, reason, method))`);
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/event" && request.method === "POST") {
+      const e = await request.json();
+      this.sql.exec(`INSERT INTO usage_daily
+        (day,source,outcome,reason,method,operations,problems,multi_operations,ai_attempts,duration_ms)
+        VALUES (?,?,?,?,?,1,?,?,?,?)
+        ON CONFLICT(day,source,outcome,reason,method) DO UPDATE SET
+          operations=operations+1, problems=problems+excluded.problems,
+          multi_operations=multi_operations+excluded.multi_operations,
+          ai_attempts=ai_attempts+excluded.ai_attempts,
+          duration_ms=duration_ms+excluded.duration_ms`,
+        e.day, e.source, e.outcome, e.reason, e.method, e.problemCount,
+        e.problemCount > 1 ? 1 : 0, e.aiAttempts, e.durationMs);
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/report") {
+      const days = Math.min(90, Math.max(1, parseInt(url.searchParams.get("days") || "14", 10) || 14));
+      const rows = [...this.sql.exec(
+        "SELECT * FROM usage_daily WHERE day >= date('now', ?) ORDER BY day DESC, source, outcome",
+        `-${days - 1} days`)];
+      return Response.json({ rows });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  }
+}
+
+function riyadhDay(offsetDays = 0) {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+async function calcReportAuthorized(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!token) return false;
+  const expected = env.CALC_REPORT_TOKEN_SHA256 || CALC_REPORT_TOKEN_SHA256;
+  return (await sha256Hex(token)) === expected;
+}
+function summarizeCalcRows(rows) {
+  const byDay = {};
+  for (const r of rows) {
+    const d = byDay[r.day] ||= { day: r.day, operations: 0, success: 0, failure: 0,
+      camera: 0, album: 0, unknownSource: 0, problems: 0, multiOperations: 0,
+      aiOperations: 0, cacheOperations: 0, localOperations: 0, aiAttempts: 0,
+      durationMs: 0, failureReasons: {} };
+    d.operations += r.operations; d.problems += r.problems;
+    d.multiOperations += r.multi_operations; d.aiAttempts += r.ai_attempts;
+    d.durationMs += r.duration_ms;
+    if (r.outcome === "success") d.success += r.operations; else {
+      d.failure += r.operations;
+      const reason = r.reason || "unknown";
+      d.failureReasons[reason] = (d.failureReasons[reason] || 0) + r.operations;
+    }
+    if (r.source === "camera") d.camera += r.operations;
+    else if (r.source === "album") d.album += r.operations;
+    else d.unknownSource += r.operations;
+    if (r.method === "ai") d.aiOperations += r.operations;
+    else if (r.method === "cache") d.cacheOperations += r.operations;
+    else if (r.method === "local") d.localOperations += r.operations;
+  }
+  const days = Object.values(byDay).sort((a, b) => b.day.localeCompare(a.day)).map(d => ({
+    ...d,
+    successRatePercent: d.operations ? Math.round(1000 * d.success / d.operations) / 10 : null,
+    averageDurationSeconds: d.operations ? Math.round(d.durationMs / d.operations / 100) / 10 : null,
+    estimatedCostSar: Math.round(d.aiAttempts * CALC_EST_COST_SAR_PER_AI_ATTEMPT * 100) / 100,
+    quota: { aiOperations: d.aiOperations, dailyCap: CALC_DAILY_CAP,
+      percentOfCap: Math.round(1000 * d.aiOperations / CALC_DAILY_CAP) / 10,
+      status: d.aiOperations >= CALC_DAILY_CAP ? "reached" : d.aiOperations >= CALC_DAILY_CAP * .8 ? "near" : "ok" },
+  }));
+  const totals = days.reduce((t, d) => {
+    for (const k of ["operations","success","failure","camera","album","problems","multiOperations","aiOperations","cacheOperations","localOperations","aiAttempts","estimatedCostSar"]) t[k] = Math.round(((t[k] || 0) + d[k]) * 100) / 100;
+    for (const [k, v] of Object.entries(d.failureReasons)) t.failureReasons[k] = (t.failureReasons[k] || 0) + v;
+    return t;
+  }, { failureReasons: {} });
+  return { generatedAt: new Date().toISOString(), timezone: "Asia/Riyadh",
+    privacy: "Aggregate counters only; no images, content, IP addresses, or user identifiers stored.",
+    costNote: "Estimated at SAR 0.03 per AI attempt; actual cost is SAR 0 while Gemini billing is disabled/free tier.",
+    quotaNote: "Quota shown against the calculator Worker's configured 200 AI operations/day cap; Gemini's own free-tier quota may differ.",
+    totals, days };
+}
+async function getCalcReport(env, days = 14) {
+  const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
+  const res = await stub.fetch(`https://calc-usage/report?days=${days}`);
+  const { rows } = await res.json();
+  return summarizeCalcRows(rows);
+}
+const CALC_REPORT_PAGE = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير استخدام الحاسبة</title>
+<body style="font-family:system-ui;background:#0f172a;color:#f8fafc;padding:20px;max-width:900px;margin:auto">
+<h1>تقرير استخدام الحاسبة المتكاملة</h1><p>صفحة خاصة بالمالك. أدخل رمز التقرير لعرض العدّادات.</p>
+<input id="t" type="password" placeholder="رمز التقرير" style="width:100%;padding:14px;border-radius:12px;border:0">
+<button id="b" style="width:100%;padding:14px;margin:12px 0;border:0;border-radius:12px;background:#facc15;font-weight:800">عرض التقرير</button>
+<pre id="o" style="white-space:pre-wrap;background:#1e293b;padding:16px;border-radius:16px;line-height:1.8"></pre>
+<script>
+const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء المهلة',network:'الشبكة',incomplete:'حل غير مكتمل',bad_response:'رد غير صالح',not_configured:'الخدمة غير مهيأة',service_error:'خطأ خدمة',unknown:'غير معروف'};
+document.getElementById('b').onclick=async()=>{const o=document.getElementById('o');o.textContent='جارٍ التحميل…';
+try{const r=await fetch('/calc-usage-report?days=14',{headers:{Authorization:'Bearer '+document.getElementById('t').value}});
+if(!r.ok)throw new Error('رمز غير صحيح');const d=await r.json();const t=d.totals;
+let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nالفاشلة: '+t.failure+'\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب الفشل:\\n';
+for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
+x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، فشل '+day.failure+'، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
+o.textContent=x;}catch(e){o.textContent=e.message}};
+</script></body></html>`;
+
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: cors(env) });
     const iconMatch = url.pathname.match(/^\/calculator-icon-yellow-glow-20261226-(32|180|192|512)\.png$/);
     if (iconMatch && (request.method === "GET" || request.method === "HEAD")) return calculatorIconResponse(iconMatch[1]);
+
+    if (url.pathname === "/calc-usage-event" && request.method === "POST") {
+      const origin = request.headers.get("Origin") || "";
+      if (origin !== "https://darkenfeather3370.github.io") return json(env, { ok: false, error: "FORBIDDEN" }, 403);
+      let e; try { e = await request.json(); } catch { return json(env, { ok: false }, 400); }
+      const clean = {
+        day: riyadhDay(),
+        source: ["camera", "album"].includes(e.source) ? e.source : "unknown",
+        outcome: e.outcome === "success" ? "success" : "failure",
+        reason: ["quota","timeout","network","incomplete","bad_response","not_configured","service_error"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : "unknown"),
+        method: ["ai", "cache", "local"].includes(e.method) ? e.method : "ai",
+        problemCount: Math.min(50, Math.max(0, parseInt(e.problemCount, 10) || 0)),
+        aiAttempts: Math.min(10, Math.max(0, parseInt(e.aiAttempts, 10) || 0)),
+        durationMs: Math.min(900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
+      };
+      const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
+      await stub.fetch("https://calc-usage/event", { method: "POST", body: JSON.stringify(clean) });
+      return json(env, { ok: true });
+    }
+    if (url.pathname === "/calc-usage-report" && request.method === "GET") {
+      if (!(await calcReportAuthorized(request, env))) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return json(env, await getCalcReport(env, url.searchParams.get("days") || 14));
+    }
+    if (url.pathname === "/calc-usage" && request.method === "GET") {
+      return new Response(CALC_REPORT_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    }
     const mode = url.pathname.replace(/\//g, "");
     try {
       if (mode === "flight") return json(env, { ok: true, ...(await searchFlight(env)) });
@@ -4721,5 +4874,16 @@ export default {
     } catch (e) {
       return json(env, { ok: false, error: e.message || "خطأ في المصدر" }, 502);
     }
+  },
+  async scheduled(event, env, ctx) {
+    // Optional daily email/webhook delivery. Inactive until the owner sets
+    // CALC_REPORT_WEBHOOK_URL to an email-automation webhook; no credentials in code.
+    if (!env.CALC_REPORT_WEBHOOK_URL) return;
+    const report = await getCalcReport(env, 2);
+    const yesterday = report.days.find(d => d.day === riyadhDay(-1)) || null;
+    ctx.waitUntil(fetch(env.CALC_REPORT_WEBHOOK_URL, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subject: "تقرير استخدام الحاسبة اليومي", day: riyadhDay(-1), summary: yesterday, report }),
+    }));
   },
 };

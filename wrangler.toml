@@ -11,3 +11,14 @@ workers_dev = true
 #   TRAIN_SEARCH_URL / BUS_SEARCH_URL = JSON endpoints if/when available
 
 # Workers Builds connected: pushes to main deploy worker.js to Cloudflare.
+
+[[durable_objects.bindings]]
+name = "CALC_USAGE"
+class_name = "CalcUsageStats"
+
+[[migrations]]
+tag = "calc-usage-v1"
+new_sqlite_classes = ["CalcUsageStats"]
+
+[triggers]
+crons = ["0 21 * * *"]
