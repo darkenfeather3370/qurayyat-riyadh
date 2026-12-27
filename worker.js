@@ -4659,7 +4659,10 @@ async function searchFlight(env) {
         const quota = await flightQuota(env);
         return { trip: trips[0], quota };
       }
-      if (errors.length === 4) throw new Error(errors[0].error);
+      // "No results" for one date means no flight that day, not a source
+      // failure: keep scanning the following days for the nearest flight.
+      const fatal = errors.filter((r) => !/hasn't returned any results|no results/i.test(r.error));
+      if (fatal.length === 4) throw new Error(fatal[0].error);
     }
     throw new Error("لا توجد رحلات قادمة خلال 14 يومًا في المصدر");
   });
@@ -4683,6 +4686,52 @@ function normalizeTrip(t, mode, fallback) {
   };
 }
 
+// Published timetables, verified 2026-12-26. Bus: daily departures.
+// Train: weekly Saturday night departure. Times are Asia/Riyadh.
+const TIMETABLES = {
+  bus: [
+    { dep: "08:00", arr: "05:20", arrDays: 1, operator: "درب الوطن NN-21" },
+    { dep: "10:00", arr: "09:11", arrDays: 1, operator: "درب الوطن NN-28" },
+    { dep: "14:00", arr: "13:25", arrDays: 1, operator: "درب الوطن NN-28" },
+    { dep: "22:00", arr: "19:32", arrDays: 1, operator: "درب الوطن NN-21" },
+  ],
+  train: [
+    { dep: "21:25", arr: "07:58", arrDays: 1, weekday: 6, operator: "قطار الشمال (سار) عبر ماسي", price: 310, className: "الدرجة السياحية (توفير)" },
+  ],
+};
+
+function timetableTrip(mode) {
+  const now = new Date();
+  const base = riyadhNow();
+  let best = null;
+  for (let offset = 0; offset < 8; offset++) {
+    const d = new Date(base); d.setDate(d.getDate() + offset);
+    for (const t of TIMETABLES[mode]) {
+      if (t.weekday != null && d.getDay() !== t.weekday) continue;
+      const dep = new Date(`${dateStr(d)}T${t.dep}:00+03:00`);
+      if (dep <= now) continue;
+      const arrDate = new Date(d); arrDate.setDate(arrDate.getDate() + (t.arrDays || 0));
+      const arr = new Date(`${dateStr(arrDate)}T${t.arr}:00+03:00`);
+      if (!best || dep < best.dep) best = { ...t, dep, arr };
+    }
+    if (best) break;
+  }
+  if (!best) throw new Error("لا توجد مغادرة قادمة في الجدول المنشور");
+  return {
+    mode,
+    departure: best.dep.toISOString(),
+    arrival: best.arr.toISOString(),
+    operator: best.operator,
+    className: best.className || "حسب التوفر في الحجز",
+    price: best.price ?? null,
+    currency: "SAR",
+    url: mode === "train" ? "https://masiapp.com/" : "https://reservation.darbalwatan.com/",
+    source: mode === "train"
+      ? "جدول سار الأسبوعي — أكّد المقعد والسعر في ماسي"
+      : "جدول درب الوطن اليومي — أكّد المقعد والسعر في الحجز",
+  };
+}
+
 async function searchOfficial(env, mode) {
   const conf = mode === "train"
     ? { url: env.TRAIN_SEARCH_URL, page: "https://masiapp.com/", operator: "قطار الشمال (سار) عبر ماسي", className: "—", source: "ماسي / سار", label: "ماسي" }
@@ -4698,11 +4747,11 @@ async function searchOfficial(env, mode) {
       if (trips.length) return { trip: trips[0] };
       throw new Error(`لا توجد رحلات قادمة في مصدر ${conf.label}`);
     }
-    // No public self-service API exists for Masi/SAR or Darb Al Watan;
-    // verify the official site is reachable, then report honestly.
-    const res = await fetch(conf.page, { headers: { "User-Agent": "Mozilla/5.0" } }).catch(() => null);
-    if (!res || !res.ok) throw new Error(`تعذر الوصول إلى موقع ${conf.label} الرسمي`);
-    throw new Error(`موقع ${conf.label} لا يوفر بحثًا آليًا عامًا؛ افتح رابط الحجز الرسمي للتحقق`);
+    // No public self-service API exists for Masi/SAR or Darb Al Watan, and
+    // their sites block automated checks from Cloudflare. Fall back to the
+    // operators' published timetable (verified 2026-12-26) and label it as
+    // schedule-only: seats/price must be confirmed on the booking site.
+    return { trip: timetableTrip(mode) };
   });
 }
 
