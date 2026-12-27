@@ -4556,7 +4556,7 @@ function calculatorIconResponse(size) {
 function cors(env) {
   return {
     "Access-Control-Allow-Origin": env.ALLOWED_ORIGIN || "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
   };
 }
@@ -4740,6 +4740,10 @@ export class CalcUsageStats {
         e.problemCount > 1 ? 1 : 0, e.aiAttempts, e.durationMs);
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/clear" && request.method === "DELETE") {
+      this.sql.exec("DELETE FROM usage_daily");
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/report") {
       const days = Math.min(90, Math.max(1, parseInt(url.searchParams.get("days") || "14", 10) || 14));
       const rows = [...this.sql.exec(
@@ -4861,6 +4865,12 @@ export default {
     if (url.pathname === "/calc-usage-report" && request.method === "GET") {
       if (!(await calcReportAuthorized(request, env))) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
       return json(env, await getCalcReport(env, url.searchParams.get("days") || 14));
+    }
+    if (url.pathname === "/calc-usage-report" && request.method === "DELETE") {
+      if (!(await calcReportAuthorized(request, env))) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
+      await stub.fetch("https://calc-usage/clear", { method: "DELETE" });
+      return json(env, { ok: true, cleared: true });
     }
     if (url.pathname === "/calc-usage" && request.method === "GET") {
       return new Response(CALC_REPORT_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
