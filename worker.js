@@ -4707,6 +4707,10 @@ async function searchOfficial(env, mode) {
 }
 
 // ---------- SultanCalc anonymized usage reporting ----------
+// Sultan's rule (2026-12-27): only home-screen-icon launches are counted.
+// Events without launchMode:'home_screen' are ignored server-side and never
+// stored or numbered. Historical rows from before the rule (launch_mode='')
+// are kept, shown separately, and excluded from counted totals.
 // Stores aggregate counters only: no images, problem text, answers, names,
 // accounts, or IP addresses. Devices are told apart by a SHA-256 hash of an
 // anonymous random ID generated on the device (labelled iPhone #1, #2, ...);
@@ -4739,6 +4743,27 @@ export class CalcUsageStats {
       this.sql.exec("ALTER TABLE usage_events ADD COLUMN device_hash TEXT NOT NULL DEFAULT ''");
     if (!eventCols.includes("device_number"))
       this.sql.exec("ALTER TABLE usage_events ADD COLUMN device_number INTEGER NOT NULL DEFAULT 0");
+    if (!eventCols.includes("launch_mode"))
+      this.sql.exec("ALTER TABLE usage_events ADD COLUMN launch_mode TEXT NOT NULL DEFAULT ''");
+    if (!eventCols.includes("is_test"))
+      this.sql.exec("ALTER TABLE usage_events ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0");
+    const dailyCols = [...this.sql.exec("PRAGMA table_info(usage_daily)")].map(r => r.name);
+    if (!dailyCols.includes("launch_mode")) {
+      this.sql.exec(`CREATE TABLE usage_daily_new (
+        day TEXT NOT NULL, source TEXT NOT NULL, outcome TEXT NOT NULL,
+        reason TEXT NOT NULL, method TEXT NOT NULL,
+        launch_mode TEXT NOT NULL DEFAULT '',
+        operations INTEGER NOT NULL DEFAULT 0, problems INTEGER NOT NULL DEFAULT 0,
+        multi_operations INTEGER NOT NULL DEFAULT 0, ai_attempts INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(day, source, outcome, reason, method, launch_mode))`);
+      this.sql.exec(`INSERT INTO usage_daily_new
+        (day,source,outcome,reason,method,launch_mode,operations,problems,multi_operations,ai_attempts,duration_ms)
+        SELECT day,source,outcome,reason,method,'',operations,problems,multi_operations,ai_attempts,duration_ms
+        FROM usage_daily`);
+      this.sql.exec("DROP TABLE usage_daily");
+      this.sql.exec("ALTER TABLE usage_daily_new RENAME TO usage_daily");
+    }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS calc_devices (
       device_hash TEXT PRIMARY KEY, device_type TEXT NOT NULL,
       device_number INTEGER NOT NULL, first_seen INTEGER NOT NULL)`);
@@ -4751,7 +4776,7 @@ export class CalcUsageStats {
     if (url.pathname === "/event" && request.method === "POST") {
       const e = await request.json();
       let deviceNumber = 0;
-      if (e.deviceHash) {
+      if (e.deviceHash && !e.isTest) {
         const known = [...this.sql.exec(
           "SELECT device_number FROM calc_devices WHERE device_hash=?", e.deviceHash)][0];
         if (known) deviceNumber = known.device_number;
@@ -4764,23 +4789,24 @@ export class CalcUsageStats {
         }
       }
       this.sql.exec(`INSERT INTO usage_events
-        (occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        e.occurredAt, e.day, e.eventType, e.deviceType, e.deviceHash || "", deviceNumber,
+        (occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms,launch_mode,is_test)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        e.occurredAt, e.day, e.eventType, e.deviceType, e.isTest ? "" : (e.deviceHash || ""), deviceNumber,
         e.source || "", e.outcome || "",
-        e.reason || "", e.method || "", e.problemCount || 0, e.aiAttempts || 0, e.durationMs || 0);
+        e.reason || "", e.method || "", e.problemCount || 0, e.aiAttempts || 0, e.durationMs || 0,
+        e.launchMode || "", e.isTest ? 1 : 0);
       // Keep event-level detail bounded to the latest 90 days.
       this.sql.exec("DELETE FROM usage_events WHERE occurred_at < ?", Date.now() - 90*86400000);
-      if (["session","open","six_seven"].includes(e.eventType)) return Response.json({ ok: true });
+      if (e.isTest || ["session","open","six_seven"].includes(e.eventType)) return Response.json({ ok: true });
       this.sql.exec(`INSERT INTO usage_daily
-        (day,source,outcome,reason,method,operations,problems,multi_operations,ai_attempts,duration_ms)
-        VALUES (?,?,?,?,?,1,?,?,?,?)
-        ON CONFLICT(day,source,outcome,reason,method) DO UPDATE SET
+        (day,source,outcome,reason,method,launch_mode,operations,problems,multi_operations,ai_attempts,duration_ms)
+        VALUES (?,?,?,?,?,?,1,?,?,?,?)
+        ON CONFLICT(day,source,outcome,reason,method,launch_mode) DO UPDATE SET
           operations=operations+1, problems=problems+excluded.problems,
           multi_operations=multi_operations+excluded.multi_operations,
           ai_attempts=ai_attempts+excluded.ai_attempts,
           duration_ms=duration_ms+excluded.duration_ms`,
-        e.day, e.source, e.outcome, e.reason, e.method, e.problemCount,
+        e.day, e.source, e.outcome, e.reason, e.method, e.launchMode || "", e.problemCount,
         e.problemCount > 1 ? 1 : 0, e.aiAttempts, e.durationMs);
       return Response.json({ ok: true });
     }
@@ -4805,6 +4831,10 @@ export class CalcUsageStats {
       return Response.json({ ok: true });
     }
     if (url.pathname === "/clear" && request.method === "DELETE") {
+      if (url.searchParams.get("test") === "1") {
+        this.sql.exec("DELETE FROM usage_events WHERE is_test=1");
+        return Response.json({ ok: true, testOnly: true });
+      }
       this.sql.exec("DELETE FROM usage_daily"); this.sql.exec("DELETE FROM usage_events");
       return Response.json({ ok: true });
     }
@@ -4814,19 +4844,19 @@ export class CalcUsageStats {
         "SELECT * FROM usage_daily WHERE day >= date('now', ?) ORDER BY day DESC, source, outcome",
         `-${days - 1} days`)];
       const events = [...this.sql.exec(
-        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 200",
+        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms,launch_mode FROM usage_events WHERE is_test=0 AND day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 30000",
         `-${days - 1} days`)];
       const solverEvents = [...this.sql.exec(
-        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE event_type='solver' AND day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 1000",
+        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms,launch_mode FROM usage_events WHERE is_test=0 AND launch_mode='home_screen' AND event_type='solver' AND day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 1000",
         `-${days - 1} days`)];
       const sixSevenEvents = [...this.sql.exec(
-        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE event_type='six_seven' AND day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 1000",
+        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms,launch_mode FROM usage_events WHERE is_test=0 AND launch_mode='home_screen' AND event_type='six_seven' AND day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 1000",
         `-${days - 1} days`)];
       const sixSevenByDay = [...this.sql.exec(
-        "SELECT day, COUNT(*) AS n FROM usage_events WHERE event_type='six_seven' AND day >= date('now', ?) GROUP BY day ORDER BY day DESC",
+        "SELECT day, COUNT(*) AS n FROM usage_events WHERE is_test=0 AND launch_mode='home_screen' AND event_type='six_seven' AND day >= date('now', ?) GROUP BY day ORDER BY day DESC",
         `-${days - 1} days`)];
       const sixSevenByDevice = [...this.sql.exec(
-        "SELECT device_type,device_number,device_hash,COUNT(*) AS n,MAX(occurred_at) AS last_at FROM usage_events WHERE event_type='six_seven' AND day >= date('now', ?) GROUP BY device_hash,device_type,device_number ORDER BY n DESC",
+        "SELECT device_type,device_number,device_hash,COUNT(*) AS n,MAX(occurred_at) AS last_at FROM usage_events WHERE is_test=0 AND launch_mode='home_screen' AND event_type='six_seven' AND day >= date('now', ?) GROUP BY device_hash,device_type,device_number ORDER BY n DESC",
         `-${days - 1} days`)];
       return Response.json({ rows, events, solverEvents, sixSevenEvents, sixSevenByDay, sixSevenByDevice });
     }
@@ -4862,7 +4892,31 @@ async function calcReportAuthorized(request, env) {
   const expected = env.CALC_REPORT_TOKEN_SHA256 || CALC_REPORT_TOKEN_SHA256;
   return (await sha256Hex(token)) === expected;
 }
-function summarizeCalcRows(rows, events = [], sixSevenAgg = {}, detailEvents = {}) {
+function summarizeCalcRows(allRows, allEvents = [], sixSevenAgg = {}, detailEvents = {}) {
+  // Counted totals include ONLY home-screen-icon launches. Historical rows
+  // from before the rule (launch_mode='') are preserved and summarized
+  // separately in legacyBeforeHomeScreenOnly, never mixed into totals.
+  const rows = allRows.filter(r => r.launch_mode === "home_screen");
+  const legacyRows = allRows.filter(r => r.launch_mode !== "home_screen");
+  const events = allEvents.filter(e => e.launch_mode === "home_screen");
+  const legacyEvents = allEvents.filter(e => e.launch_mode !== "home_screen");
+  const legacyBeforeHomeScreenOnly = {
+    opens: legacyEvents.filter(e => e.event_type === "open").length,
+    totalSessionDurationSeconds: Math.round(legacyEvents
+      .filter(e => e.event_type === "session")
+      .reduce((sum,e)=>sum+e.duration_ms,0) / 100) / 10,
+    sixSeven: legacyEvents.filter(e => e.event_type === "six_seven").length,
+    devices: new Set(legacyEvents.map(e=>e.device_hash).filter(Boolean)).size,
+    solverOperations: legacyRows.reduce((sum,r)=>sum+r.operations,0),
+    success: legacyRows.filter(r=>r.outcome==="success").reduce((sum,r)=>sum+r.operations,0),
+    incomplete: legacyRows.filter(r=>r.outcome==="incomplete").reduce((sum,r)=>sum+r.operations,0),
+    failure: legacyRows.filter(r=>r.outcome!=="success"&&r.outcome!=="incomplete")
+      .reduce((sum,r)=>sum+r.operations,0),
+    problems: legacyRows.reduce((sum,r)=>sum+r.problems,0),
+    camera: legacyRows.filter(r=>r.source==="camera").reduce((sum,r)=>sum+r.operations,0),
+    album: legacyRows.filter(r=>r.source==="album").reduce((sum,r)=>sum+r.operations,0),
+    note: "بيانات مسجلة قبل تطبيق قاعدة أيقونة الشاشة الرئيسية؛ لم يكن وضع الدخول مسجلًا فيها، فهي محفوظة منفصلة ولا تدخل في مجاميع التقرير.",
+  };
   const byDay = {};
   for (const r of rows) {
     const d = byDay[r.day] ||= { day: r.day, operations: 0, success: 0, failure: 0,
@@ -4942,6 +4996,7 @@ function summarizeCalcRows(rows, events = [], sixSevenAgg = {}, detailEvents = {
     problems: e.problems, aiAttempts: e.ai_attempts,
     durationMs: e.duration_ms,
     durationSeconds: Math.round(e.duration_ms / 100) / 10,
+    launchMode: e.launch_mode || "",
   });
   const recentEvents = events.map(mapEvent);
   const solverEvents = (detailEvents.solverEvents || events.filter(e => e.event_type === "solver")).map(mapEvent);
@@ -4986,12 +5041,14 @@ function summarizeCalcRows(rows, events = [], sixSevenAgg = {}, detailEvents = {
     sixSeven: totals.sixSeven || 0,
     totalSessionDurationSeconds: Math.round(sessionDurationMs/100)/10,
     averageSessionDurationSeconds: sessionCount ? Math.round(sessionDurationMs/sessionCount/100)/10 : null,
-    note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close. Devices carry only an anonymous random ID, hashed server-side and labelled per type (iPhone #1, iPhone #2, ...).",
+    note: "Only home-screen-icon launches are counted. Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close. Devices carry only an anonymous random ID, hashed server-side and labelled per type (iPhone #1, iPhone #2, ...). Browser launches are not recorded and generate no device number.",
   };
   return { generatedAt: new Date().toISOString(), timezone: "Asia/Riyadh",
+    countingRule: "من الآن تُحتسب في التقرير فقط الأجهزة التي تدخل من أيقونة الشاشة الرئيسية؛ الدخول من المتصفح لا يُسجل ولا يُحتسب ولا يولّد رقم جهاز. البيانات السابقة محفوظة منفصلة في legacyBeforeHomeScreenOnly ولا تدخل المجاميع.",
+    legacyBeforeHomeScreenOnly,
     deviceCount: devices.filter(d => d.deviceNumber > 0).length,
     devices, durationSummary, recentEvents, solverEvents, sixSevenEvents,
-    privacy: "No images, content, IP addresses, names, or accounts stored. Devices are distinguished only by a hash of an anonymous random ID generated on the device, shown as e.g. iPhone #1 / iPhone #2. Event detail is limited to device label, Riyadh date/time, event kind, outcome, and duration, retained 90 days (latest 200 mixed events; latest 1000 solver and 1000 six-seven events listed separately).",
+    privacy: "No images, content, IP addresses, names, or accounts stored. Only home-screen-icon launches are counted; browser launches are not recorded. Devices are distinguished only by a hash of an anonymous random ID generated on the device, shown as e.g. iPhone #1 / iPhone #2. Event detail is limited to device label, Riyadh date/time, event kind, outcome, and duration, retained 90 days (latest 1000 solver and 1000 six-seven home-screen events listed separately). Historical rows from before the rule are preserved separately and excluded from counted totals.",
     costNote: "Estimated at SAR 0.03 per AI attempt; actual cost is SAR 0 while Gemini billing is disabled/free tier.",
     quotaNote: "Quota shown against the calculator Worker's configured 200 AI operations/day cap; Gemini's own free-tier quota may differ.",
     totals, days };
@@ -5014,7 +5071,7 @@ const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء ال�
 document.getElementById('b').onclick=async()=>{const o=document.getElementById('o');o.textContent='جارٍ التحميل…';
 try{const r=await fetch('/calc-usage-login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('t').value,days:14})});
 if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error==='LOCKED'?'تم القفل مؤقتًا بعد محاولات خاطئة، حاول بعد 15 دقيقة':'رمز PIN غير صحيح')}const d=await r.json();const t=d.totals;
-let x='آخر 14 يومًا\\nاستخدام كود 67 المضحك: '+(t.sixSeven||0)+' مرة\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nغير المكتملة (المجموع): '+(t.incompleteTotal||0)+'\\n- أغلقها/ألغاها المستخدم قبل الحل: '+(t.abandoned||0)+'\\n- تعذر حلها (فشل الخدمة): '+(t.unableToComplete||0)+'\\nمدة الانتظار قبل الإغلاق/الإلغاء: المجموع '+(t.incompleteWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.incompleteWaitAverageSeconds??'—')+' ثانية\\nمدة الانتظار قبل تعذر الحل: المجموع '+(t.unableWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.unableWaitAverageSeconds??'—')+' ثانية\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب عدم الاكتمال (إغلاق/إلغاء):\\n';
+let x='آخر 14 يومًا\\n'+(d.countingRule||'')+'\\nاستخدام كود 67 المضحك (أيقونة الشاشة الرئيسية فقط): '+(t.sixSeven||0)+' مرة\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nغير المكتملة (المجموع): '+(t.incompleteTotal||0)+'\\n- أغلقها/ألغاها المستخدم قبل الحل: '+(t.abandoned||0)+'\\n- تعذر حلها (فشل الخدمة): '+(t.unableToComplete||0)+'\\nمدة الانتظار قبل الإغلاق/الإلغاء: المجموع '+(t.incompleteWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.incompleteWaitAverageSeconds??'—')+' ثانية\\nمدة الانتظار قبل تعذر الحل: المجموع '+(t.unableWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.unableWaitAverageSeconds??'—')+' ثانية\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب عدم الاكتمال (إغلاق/إلغاء):\\n';
 for(const [k,v] of Object.entries(t.incompleteReasons||{}))x+='- '+(labels[k]||k)+': '+v+'\\n';
 x+='\\nأسباب تعذر الحل (الفشل):\\n';
 for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
@@ -5029,6 +5086,7 @@ for(const ev of (d.sixSevenEvents||[]))x+='- '+ev.dateTimeRiyadh+' | '+ev.device
 x+='\\nأحدث الاستخدامات (بتوقيت الرياض):\\n';
 for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='six_seven'?'استخدام كود 67 المضحك':ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':ev.outcome==='incomplete'?'غير مكتمل ('+(labels[ev.reason]||ev.reason)+')':'تعذر حله ('+(labels[ev.reason]||ev.reason)+')'))+' | '+(ev.outcome==='incomplete'?'انتظر '+ev.durationSeconds+' ثانية قبل الإغلاق':'المدة '+ev.durationSeconds+' ثانية')+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
 x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': كود 67 المضحك '+(day.sixSeven||0)+' مرة، '+day.operations+' عملية، نجاح '+day.success+'، غير مكتملة '+(day.incompleteTotal||0)+' (أغلقها المستخدم '+(day.abandoned||0)+'، تعذر حلها '+(day.unableToComplete||0)+')، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
+const lg=d.legacyBeforeHomeScreenOnly;if(lg&&(lg.opens||lg.solverOperations||lg.sixSeven))x+='\\nقبل قاعدة الأيقونة (محفوظ منفصلًا ولا يدخل المجاميع): '+lg.opens+' جلسة، مدة '+lg.totalSessionDurationSeconds+' ثانية، '+lg.devices+' جهازًا مرقمًا، كود 67 '+(lg.sixSeven||0)+' مرة، عمليات حل '+lg.solverOperations+' (ناجحة '+lg.success+'، غير مكتملة '+lg.incomplete+'، تعذر حلها '+lg.failure+')\\n';
 o.textContent=x;}catch(e){o.textContent=e.message}};
 </script></body></html>`;
 
@@ -5044,6 +5102,11 @@ export default {
       const origin = request.headers.get("Origin") || "";
       if (origin !== "https://darkenfeather3370.github.io") return json(env, { ok: false, error: "FORBIDDEN" }, 403);
       let e; try { e = await request.json(); } catch { return json(env, { ok: false }, 400); }
+      // Home-screen-only rule, enforced server-side: a browser launch (or an
+      // old client that does not report launch mode) is never stored,
+      // counted, or assigned a device number.
+      if (e.launchMode !== "home_screen")
+        return json(env, { ok: true, ignored: true, reason: "browser_launch_not_counted" });
       const clean = {
         occurredAt: Date.now(),
         day: riyadhDay(),
@@ -5058,6 +5121,8 @@ export default {
         problemCount: Math.min(50, Math.max(0, parseInt(e.problemCount, 10) || 0)),
         aiAttempts: Math.min(10, Math.max(0, parseInt(e.aiAttempts, 10) || 0)),
         durationMs: Math.min(["session","open","six_seven"].includes(e.eventType) ? 43200000 : 900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
+        launchMode: "home_screen",
+        isTest: e.test === 1 || e.test === true,
       };
       const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
       await stub.fetch("https://calc-usage/event", { method: "POST", body: JSON.stringify(clean) });
@@ -5083,8 +5148,9 @@ export default {
     if (url.pathname === "/calc-usage-report" && request.method === "DELETE") {
       if (!(await calcReportAuthorized(request, env))) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
       const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
-      await stub.fetch("https://calc-usage/clear", { method: "DELETE" });
-      return json(env, { ok: true, cleared: true });
+      const testOnly = url.searchParams.get("test") === "1";
+      await stub.fetch("https://calc-usage/clear" + (testOnly ? "?test=1" : ""), { method: "DELETE" });
+      return json(env, { ok: true, cleared: true, testOnly });
     }
     if (url.pathname === "/calc-usage" && request.method === "GET") {
       return new Response(CALC_REPORT_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
