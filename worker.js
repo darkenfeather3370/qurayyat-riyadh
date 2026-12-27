@@ -4708,7 +4708,9 @@ async function searchOfficial(env, mode) {
 
 // ---------- SultanCalc anonymized usage reporting ----------
 // Stores aggregate counters only: no images, problem text, answers, names,
-// accounts, IP addresses, or device identifiers.
+// accounts, or IP addresses. Devices are told apart by a SHA-256 hash of an
+// anonymous random ID generated on the device (labelled iPhone #1, #2, ...);
+// the raw ID and any hardware/personal identifier are never stored.
 const CALC_REPORT_TOKEN_SHA256 = "faf2dab8930aa0ce4c7885fa20a55c3347ee3a306f3c9a74e211a24a455f093d";
 const CALC_REPORT_PIN_SHA256 = "ac95987aa0fb6281b1c80ac96ea92d3c0bc51e8e6e7068f70b1d1e3e6e1e207f";
 const CALC_DAILY_CAP = 200;
@@ -4732,6 +4734,14 @@ export class CalcUsageStats {
       problems INTEGER NOT NULL DEFAULT 0, ai_attempts INTEGER NOT NULL DEFAULT 0,
       duration_ms INTEGER NOT NULL DEFAULT 0)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS usage_events_day_idx ON usage_events(day, occurred_at DESC)`);
+    const eventCols = [...this.sql.exec("PRAGMA table_info(usage_events)")].map(r => r.name);
+    if (!eventCols.includes("device_hash"))
+      this.sql.exec("ALTER TABLE usage_events ADD COLUMN device_hash TEXT NOT NULL DEFAULT ''");
+    if (!eventCols.includes("device_number"))
+      this.sql.exec("ALTER TABLE usage_events ADD COLUMN device_number INTEGER NOT NULL DEFAULT 0");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS calc_devices (
+      device_hash TEXT PRIMARY KEY, device_type TEXT NOT NULL,
+      device_number INTEGER NOT NULL, first_seen INTEGER NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS login_guard (
       ip_hash TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0,
       locked_until INTEGER NOT NULL DEFAULT 0)`);
@@ -4740,10 +4750,24 @@ export class CalcUsageStats {
     const url = new URL(request.url);
     if (url.pathname === "/event" && request.method === "POST") {
       const e = await request.json();
+      let deviceNumber = 0;
+      if (e.deviceHash) {
+        const known = [...this.sql.exec(
+          "SELECT device_number FROM calc_devices WHERE device_hash=?", e.deviceHash)][0];
+        if (known) deviceNumber = known.device_number;
+        else {
+          deviceNumber = ([...this.sql.exec(
+            "SELECT COALESCE(MAX(device_number),0)+1 AS n FROM calc_devices WHERE device_type=?",
+            e.deviceType)][0] || {}).n || 1;
+          this.sql.exec("INSERT INTO calc_devices(device_hash,device_type,device_number,first_seen) VALUES(?,?,?,?)",
+            e.deviceHash, e.deviceType, deviceNumber, e.occurredAt);
+        }
+      }
       this.sql.exec(`INSERT INTO usage_events
-        (occurred_at,day,event_type,device_type,source,outcome,reason,method,problems,ai_attempts,duration_ms)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-        e.occurredAt, e.day, e.eventType, e.deviceType, e.source || "", e.outcome || "",
+        (occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        e.occurredAt, e.day, e.eventType, e.deviceType, e.deviceHash || "", deviceNumber,
+        e.source || "", e.outcome || "",
         e.reason || "", e.method || "", e.problemCount || 0, e.aiAttempts || 0, e.durationMs || 0);
       // Keep event-level detail bounded to the latest 90 days.
       this.sql.exec("DELETE FROM usage_events WHERE occurred_at < ?", Date.now() - 90*86400000);
@@ -4790,7 +4814,7 @@ export class CalcUsageStats {
         "SELECT * FROM usage_daily WHERE day >= date('now', ?) ORDER BY day DESC, source, outcome",
         `-${days - 1} days`)];
       const events = [...this.sql.exec(
-        "SELECT occurred_at,day,event_type,device_type,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 200",
+        "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 200",
         `-${days - 1} days`)];
       return Response.json({ rows, events });
     }
@@ -4872,7 +4896,10 @@ function summarizeCalcRows(rows, events = []) {
     occurredAt: new Date(e.occurred_at).toISOString(),
     dateTimeRiyadh: fmtRiyadh(e.occurred_at), day: e.day,
     eventType: e.event_type, deviceType: e.device_type,
-    deviceLabel: deviceLabels[e.device_type] || e.device_type,
+    deviceNumber: e.device_number || 0,
+    deviceKey: e.device_hash || (e.device_type + ":unknown"),
+    deviceLabel: (deviceLabels[e.device_type] || e.device_type) +
+      (e.device_number ? " #" + e.device_number : " (قبل تمييز الأجهزة)"),
     source: e.source, outcome: e.outcome, reason: e.reason, method: e.method,
     problems: e.problems, aiAttempts: e.ai_attempts,
     durationMs: e.duration_ms,
@@ -4881,7 +4908,8 @@ function summarizeCalcRows(rows, events = []) {
   const byDevice = {};
   let sessionCount=0, sessionDurationMs=0, solverEventCount=0, solverDurationMs=0;
   for (const e of recentEvents) {
-    const d = byDevice[e.deviceType] ||= { deviceType:e.deviceType, deviceLabel:e.deviceLabel,
+    const d = byDevice[e.deviceKey] ||= { deviceType:e.deviceType, deviceNumber:e.deviceNumber,
+      deviceLabel:e.deviceLabel,
       events:0, solverOperations:0, sessions:0, solverDurationMs:0, sessionDurationMs:0 };
     d.events++;
     if (e.eventType === "open") { d.sessions++; sessionCount++; }
@@ -4900,11 +4928,12 @@ function summarizeCalcRows(rows, events = []) {
     sessions: sessionCount,
     totalSessionDurationSeconds: Math.round(sessionDurationMs/100)/10,
     averageSessionDurationSeconds: sessionCount ? Math.round(sessionDurationMs/sessionCount/100)/10 : null,
-    note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close; no session or device identifier is stored.",
+    note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close. Devices carry only an anonymous random ID, hashed server-side and labelled per type (iPhone #1, iPhone #2, ...).",
   };
   return { generatedAt: new Date().toISOString(), timezone: "Asia/Riyadh",
+    deviceCount: devices.filter(d => d.deviceNumber > 0).length,
     devices, durationSummary, recentEvents,
-    privacy: "No images, content, IP addresses, names, accounts, session IDs, or device identifiers stored. Event detail is limited to coarse device type, Riyadh date/time, event kind, outcome, and duration, retained 90 days (latest 200 shown).",
+    privacy: "No images, content, IP addresses, names, or accounts stored. Devices are distinguished only by a hash of an anonymous random ID generated on the device, shown as e.g. iPhone #1 / iPhone #2. Event detail is limited to device label, Riyadh date/time, event kind, outcome, and duration, retained 90 days (latest 200 shown).",
     costNote: "Estimated at SAR 0.03 per AI attempt; actual cost is SAR 0 while Gemini billing is disabled/free tier.",
     quotaNote: "Quota shown against the calculator Worker's configured 200 AI operations/day cap; Gemini's own free-tier quota may differ.",
     totals, days };
@@ -4929,10 +4958,10 @@ try{const r=await fetch('/calc-usage-login',{method:'POST',headers:{'Content-Typ
 if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error==='LOCKED'?'تم القفل مؤقتًا بعد محاولات خاطئة، حاول بعد 15 دقيقة':'رمز PIN غير صحيح')}const d=await r.json();const t=d.totals;
 let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nالفاشلة: '+t.failure+'\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب الفشل:\\n';
 for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
-const ds=d.durationSummary||{};x+='\\nالمدة:\\n- متوسط مدة عملية الحل: '+(ds.averageSolverDurationSeconds??'—')+' ثانية ('+(ds.solverOperations||0)+' عملية)\\n- جلسات الاستخدام: '+(ds.sessions||0)+'، متوسط مدة الجلسة: '+(ds.averageSessionDurationSeconds??'—')+' ثانية، المجموع: '+(ds.totalSessionDurationSeconds||0)+' ثانية\\n\\nحسب نوع الجهاز:\\n';
+const ds=d.durationSummary||{};x+='\\nالمدة:\\n- متوسط مدة عملية الحل: '+(ds.averageSolverDurationSeconds??'—')+' ثانية ('+(ds.solverOperations||0)+' عملية)\\n- جلسات الاستخدام: '+(ds.sessions||0)+'، متوسط مدة الجلسة: '+(ds.averageSessionDurationSeconds??'—')+' ثانية، المجموع: '+(ds.totalSessionDurationSeconds||0)+' ثانية\\n\\nالأجهزة ('+(d.deviceCount||0)+'):\\n';
 for(const dev of (d.devices||[]))x+='- '+dev.deviceLabel+': '+dev.solverOperations+' عملية حل، '+dev.sessions+' جلسة، متوسط الحل '+(dev.averageSolverDurationSeconds??'—')+' ث، متوسط الجلسة '+(dev.averageSessionDurationSeconds??'—')+' ث\\n';
 x+='\\nأحدث الاستخدامات (بتوقيت الرياض):\\n';
-for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':'فاشل'))+' | المدة '+ev.durationSeconds+' ثانية'+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
+for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':'فاشل'))+' | المدة '+ev.durationSeconds+' ثانية'+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
 x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، فشل '+day.failure+'، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
 o.textContent=x;}catch(e){o.textContent=e.message}};
 </script></body></html>`;
@@ -4954,6 +4983,8 @@ export default {
         day: riyadhDay(),
         eventType: ["session","open"].includes(e.eventType) ? e.eventType : "solver",
         deviceType: calcDeviceType(request, e.deviceType),
+        deviceHash: /^[A-Za-z0-9-]{16,64}$/.test(String(e.deviceId || ""))
+          ? await sha256Hex("calc-device:" + e.deviceId) : "",
         source: ["session","open"].includes(e.eventType) ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
         outcome: ["session","open"].includes(e.eventType) ? "" : (e.outcome === "success" ? "success" : "failure"),
         reason: ["session","open"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : "unknown")),
