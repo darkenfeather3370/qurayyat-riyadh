@@ -4972,7 +4972,11 @@ function summarizeCalcRows(allRows, allEvents = [], sixSevenAgg = {}, detailEven
     for (const [k, v] of Object.entries(d.failureReasons)) t.failureReasons[k] = (t.failureReasons[k] || 0) + v;
     for (const [k, v] of Object.entries(d.incompleteReasons)) t.incompleteReasons[k] = (t.incompleteReasons[k] || 0) + v;
     return t;
-  }, { failureReasons: {}, incompleteReasons: {} });
+  }, { operations:0, success:0, failure:0, incomplete:0, sixSeven:0, abandoned:0,
+    unableToComplete:0, incompleteTotal:0, incompleteDurationMs:0, failureDurationMs:0,
+    camera:0, album:0, problems:0, multiOperations:0, aiOperations:0, cacheOperations:0,
+    localOperations:0, aiAttempts:0, estimatedCostSar:0,
+    failureReasons: {}, incompleteReasons: {} });
   totals.incompleteWaitTotalSeconds = Math.round((totals.incompleteDurationMs || 0) / 100) / 10;
   totals.incompleteWaitAverageSeconds = totals.incomplete ? Math.round(totals.incompleteDurationMs / totals.incomplete / 100) / 10 : null;
   totals.unableWaitTotalSeconds = Math.round((totals.failureDurationMs || 0) / 100) / 10;
