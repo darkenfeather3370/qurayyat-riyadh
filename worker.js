@@ -4884,8 +4884,9 @@ function summarizeCalcRows(rows, events = []) {
     const d = byDevice[e.deviceType] ||= { deviceType:e.deviceType, deviceLabel:e.deviceLabel,
       events:0, solverOperations:0, sessions:0, solverDurationMs:0, sessionDurationMs:0 };
     d.events++;
-    if (e.eventType === "session") { d.sessions++; d.sessionDurationMs += e.durationMs;
-      sessionCount++; sessionDurationMs += e.durationMs; }
+    if (e.eventType === "open") { d.sessions++; sessionCount++; }
+    else if (e.eventType === "session") { d.sessionDurationMs += e.durationMs;
+      sessionDurationMs += e.durationMs; }
     else { d.solverOperations++; d.solverDurationMs += e.durationMs;
       solverEventCount++; solverDurationMs += e.durationMs; }
   }
@@ -4899,7 +4900,7 @@ function summarizeCalcRows(rows, events = []) {
     sessions: sessionCount,
     totalSessionDurationSeconds: Math.round(sessionDurationMs/100)/10,
     averageSessionDurationSeconds: sessionCount ? Math.round(sessionDurationMs/sessionCount/100)/10 : null,
-    note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, sent once when the page is hidden/closed; no session or device identifier is stored.",
+    note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close; no session or device identifier is stored.",
   };
   return { generatedAt: new Date().toISOString(), timezone: "Asia/Riyadh",
     devices, durationSummary, recentEvents,
@@ -4951,15 +4952,15 @@ export default {
       const clean = {
         occurredAt: Date.now(),
         day: riyadhDay(),
-        eventType: e.eventType === "session" ? "session" : "solver",
+        eventType: ["session","open"].includes(e.eventType) ? e.eventType : "solver",
         deviceType: calcDeviceType(request, e.deviceType),
-        source: e.eventType === "session" ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
-        outcome: e.eventType === "session" ? "" : (e.outcome === "success" ? "success" : "failure"),
-        reason: e.eventType === "session" ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : "unknown")),
-        method: e.eventType === "session" ? "" : (["ai", "cache", "local"].includes(e.method) ? e.method : "ai"),
+        source: ["session","open"].includes(e.eventType) ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
+        outcome: ["session","open"].includes(e.eventType) ? "" : (e.outcome === "success" ? "success" : "failure"),
+        reason: ["session","open"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : "unknown")),
+        method: ["session","open"].includes(e.eventType) ? "" : (["ai", "cache", "local"].includes(e.method) ? e.method : "ai"),
         problemCount: Math.min(50, Math.max(0, parseInt(e.problemCount, 10) || 0)),
         aiAttempts: Math.min(10, Math.max(0, parseInt(e.aiAttempts, 10) || 0)),
-        durationMs: Math.min(e.eventType === "session" ? 43200000 : 900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
+        durationMs: Math.min(["session","open"].includes(e.eventType) ? 43200000 : 900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
       };
       const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
       await stub.fetch("https://calc-usage/event", { method: "POST", body: JSON.stringify(clean) });
