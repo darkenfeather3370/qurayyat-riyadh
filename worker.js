@@ -4747,7 +4747,7 @@ export class CalcUsageStats {
         e.reason || "", e.method || "", e.problemCount || 0, e.aiAttempts || 0, e.durationMs || 0);
       // Keep event-level detail bounded to the latest 90 days.
       this.sql.exec("DELETE FROM usage_events WHERE occurred_at < ?", Date.now() - 90*86400000);
-      if (e.eventType === "session") return Response.json({ ok: true });
+      if (e.eventType === "session" || e.eventType === "open") return Response.json({ ok: true });
       this.sql.exec(`INSERT INTO usage_daily
         (day,source,outcome,reason,method,operations,problems,multi_operations,ai_attempts,duration_ms)
         VALUES (?,?,?,?,?,1,?,?,?,?)
