@@ -4710,6 +4710,7 @@ async function searchOfficial(env, mode) {
 // Stores aggregate counters only: no images, problem text, answers, names,
 // accounts, IP addresses, or device identifiers.
 const CALC_REPORT_TOKEN_SHA256 = "faf2dab8930aa0ce4c7885fa20a55c3347ee3a306f3c9a74e211a24a455f093d";
+const CALC_REPORT_PIN_SHA256 = "ac95987aa0fb6281b1c80ac96ea92d3c0bc51e8e6e7068f70b1d1e3e6e1e207f";
 const CALC_DAILY_CAP = 200;
 const CALC_EST_COST_SAR_PER_AI_ATTEMPT = 0.03;
 
@@ -4723,6 +4724,9 @@ export class CalcUsageStats {
       multi_operations INTEGER NOT NULL DEFAULT 0, ai_attempts INTEGER NOT NULL DEFAULT 0,
       duration_ms INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(day, source, outcome, reason, method))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS login_guard (
+      ip_hash TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0)`);
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -4738,6 +4742,26 @@ export class CalcUsageStats {
           duration_ms=duration_ms+excluded.duration_ms`,
         e.day, e.source, e.outcome, e.reason, e.method, e.problemCount,
         e.problemCount > 1 ? 1 : 0, e.aiAttempts, e.durationMs);
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/login-check" && request.method === "POST") {
+      const { ipHash } = await request.json();
+      const row = [...this.sql.exec("SELECT failures, locked_until FROM login_guard WHERE ip_hash=?", ipHash)][0];
+      const now = Date.now();
+      if (row && row.locked_until > now) return Response.json({ locked: true, retryAfterSeconds: Math.ceil((row.locked_until-now)/1000) });
+      return Response.json({ locked: false });
+    }
+    if (url.pathname === "/login-result" && request.method === "POST") {
+      const { ipHash, success } = await request.json();
+      if (success) this.sql.exec("DELETE FROM login_guard WHERE ip_hash=?", ipHash);
+      else {
+        const row = [...this.sql.exec("SELECT failures FROM login_guard WHERE ip_hash=?", ipHash)][0];
+        const failures = (row?.failures || 0) + 1;
+        const lockedUntil = failures >= 5 ? Date.now() + 15*60*1000 : 0;
+        this.sql.exec(`INSERT INTO login_guard(ip_hash,failures,locked_until) VALUES(?,?,?)
+          ON CONFLICT(ip_hash) DO UPDATE SET failures=excluded.failures, locked_until=excluded.locked_until`,
+          ipHash, failures >= 5 ? 0 : failures, lockedUntil);
+      }
       return Response.json({ ok: true });
     }
     if (url.pathname === "/clear" && request.method === "DELETE") {
@@ -4821,15 +4845,15 @@ async function getCalcReport(env, days = 14) {
 const CALC_REPORT_PAGE = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير استخدام الحاسبة</title>
 <body style="font-family:system-ui;background:#0f172a;color:#f8fafc;padding:20px;max-width:900px;margin:auto">
-<h1>تقرير استخدام الحاسبة المتكاملة</h1><p>صفحة خاصة بالمالك. أدخل رمز التقرير لعرض العدّادات.</p>
-<input id="t" type="password" placeholder="رمز التقرير" style="width:100%;padding:14px;border-radius:12px;border:0">
+<h1>تقرير استخدام الحاسبة المتكاملة</h1><p>صفحة خاصة بالمالك. أدخل رمز PIN الخاص بالمالك لعرض العدّادات.</p>
+<input id="t" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="رمز PIN من 6 أرقام" style="width:100%;padding:14px;border-radius:12px;border:0">
 <button id="b" style="width:100%;padding:14px;margin:12px 0;border:0;border-radius:12px;background:#facc15;font-weight:800">عرض التقرير</button>
 <pre id="o" style="white-space:pre-wrap;background:#1e293b;padding:16px;border-radius:16px;line-height:1.8"></pre>
 <script>
 const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء المهلة',network:'الشبكة',incomplete:'حل غير مكتمل',bad_response:'رد غير صالح',not_configured:'الخدمة غير مهيأة',service_error:'خطأ خدمة',unknown:'غير معروف'};
 document.getElementById('b').onclick=async()=>{const o=document.getElementById('o');o.textContent='جارٍ التحميل…';
-try{const r=await fetch('/calc-usage-report?days=14',{headers:{Authorization:'Bearer '+document.getElementById('t').value}});
-if(!r.ok)throw new Error('رمز غير صحيح');const d=await r.json();const t=d.totals;
+try{const r=await fetch('/calc-usage-login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('t').value,days:14})});
+if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error==='LOCKED'?'تم القفل مؤقتًا بعد محاولات خاطئة، حاول بعد 15 دقيقة':'رمز PIN غير صحيح')}const d=await r.json();const t=d.totals;
 let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nالفاشلة: '+t.failure+'\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب الفشل:\\n';
 for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
 x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، فشل '+day.failure+'، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
@@ -4861,6 +4885,19 @@ export default {
       const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
       await stub.fetch("https://calc-usage/event", { method: "POST", body: JSON.stringify(clean) });
       return json(env, { ok: true });
+    }
+
+    if (url.pathname === "/calc-usage-login" && request.method === "POST") {
+      let body; try { body = await request.json(); } catch { return json(env, { ok: false, error: "BAD_JSON" }, 400); }
+      const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
+      const ipHash = await sha256Hex("calc-login:" + (request.headers.get("CF-Connecting-IP") || "unknown"));
+      const check = await (await stub.fetch("https://calc-usage/login-check", { method: "POST", body: JSON.stringify({ ipHash }) })).json();
+      if (check.locked) return json(env, { ok: false, error: "LOCKED", retryAfterSeconds: check.retryAfterSeconds }, 429);
+      const pin = String(body.pin || "");
+      const success = /^\d{6}$/.test(pin) && (await sha256Hex("sultancalc-report-pin:" + pin)) === (env.CALC_REPORT_PIN_SHA256 || CALC_REPORT_PIN_SHA256);
+      await stub.fetch("https://calc-usage/login-result", { method: "POST", body: JSON.stringify({ ipHash, success }) });
+      if (!success) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return json(env, await getCalcReport(env, body.days || 14));
     }
     if (url.pathname === "/calc-usage-report" && request.method === "GET") {
       if (!(await calcReportAuthorized(request, env))) return json(env, { ok: false, error: "UNAUTHORIZED" }, 401);
