@@ -4610,7 +4610,7 @@ function parseFlights(data, travelClass, now) {
   for (const group of [data.best_flights || [], data.other_flights || []]) {
     for (const f of group) {
       const legs = f.flights || [];
-      if (!legs.length) continue;
+      if (legs.length !== 1) continue; // direct flights only
       const first = legs[0], last = legs[legs.length - 1];
       const airline = (first.airline || "");
       if (!/saudia|السعودية|flyadeal|أديل/i.test(airline)) continue;
@@ -4732,6 +4732,55 @@ function timetableTrip(mode) {
   };
 }
 
+// Masi (SAR's official ticketing partner) public journey search, no login.
+// Scans the next Saturdays and returns the first departure with an
+// available class, with live price in halalas.
+async function searchTrainMasi() {
+  const base = riyadhNow();
+  const now = new Date();
+  for (let offset = 0; offset < 28; offset++) {
+    const d = new Date(base); d.setDate(d.getDate() + offset);
+    if (d.getDay() !== 6) continue;
+    const input = encodeURIComponent(JSON.stringify({
+      origin: "QUR", destination: "RIY", departureDate: dateStr(d),
+      passengers: { adults: 1 }, includeFareTiers: true,
+    }));
+    const res = await fetch(`https://api.masiapp.com/api/trpc/journey.search?input=${input}`, {
+      headers: {
+        "User-Agent": "Mozilla/5.0", Origin: "https://masiapp.com",
+        Referer: "https://masiapp.com/", Accept: "application/json",
+        "x-trpc-source": "frontend-mobile", "x-api-version": "1",
+      },
+    });
+    if (!res.ok) continue;
+    const data = await res.json().catch(() => null);
+    const journeys = data?.result?.data?.journeys || [];
+    for (const j of journeys) {
+      const dep = new Date(j.departureTime);
+      if (isNaN(dep) || dep <= now) continue;
+      const avail = (j.classAvailability || [])
+        .filter((c) => c.status !== "soldout" && (c.availableSeats ?? 1) > 0)
+        .sort((a, b) => (a.price?.amount ?? 1e12) - (b.price?.amount ?? 1e12));
+      if (!avail.length) continue;
+      const c = avail[0];
+      const className = c.productVariant === "cabin" ? "مقصورة خاصة"
+        : c.type === "business" ? "درجة الأعمال" : "الدرجة السياحية";
+      return {
+        mode: "train",
+        departure: dep.toISOString(),
+        arrival: j.arrivalTime ? new Date(j.arrivalTime).toISOString() : null,
+        operator: "قطار الشمال (سار) عبر ماسي",
+        className,
+        price: c.price?.amount != null ? c.price.amount / 100 : null,
+        currency: "SAR",
+        url: "https://masiapp.com/",
+        source: "ماسي — توفر وسعر حقيقيان",
+      };
+    }
+  }
+  throw new Error("لا توجد مقاعد متاحة في ماسي خلال 4 أسابيع");
+}
+
 async function searchOfficial(env, mode) {
   const conf = mode === "train"
     ? { url: env.TRAIN_SEARCH_URL, page: "https://masiapp.com/", operator: "قطار الشمال (سار) عبر ماسي", className: "—", source: "ماسي / سار", label: "ماسي" }
@@ -4747,10 +4796,13 @@ async function searchOfficial(env, mode) {
       if (trips.length) return { trip: trips[0] };
       throw new Error(`لا توجد رحلات قادمة في مصدر ${conf.label}`);
     }
-    // No public self-service API exists for Masi/SAR or Darb Al Watan, and
-    // their sites block automated checks from Cloudflare. Fall back to the
-    // operators' published timetable (verified 2026-12-26) and label it as
-    // schedule-only: seats/price must be confirmed on the booking site.
+    if (mode === "train") {
+      try { return { trip: await searchTrainMasi() }; }
+      catch { /* fall through to published timetable */ }
+    }
+    // Darb Al Watan has no usable public search API from Cloudflare.
+    // Fall back to the operator's published timetable (verified
+    // 2026-12-26), labelled schedule-only.
     return { trip: timetableTrip(mode) };
   });
 }
