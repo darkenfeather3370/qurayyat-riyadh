@@ -4771,7 +4771,7 @@ export class CalcUsageStats {
         e.reason || "", e.method || "", e.problemCount || 0, e.aiAttempts || 0, e.durationMs || 0);
       // Keep event-level detail bounded to the latest 90 days.
       this.sql.exec("DELETE FROM usage_events WHERE occurred_at < ?", Date.now() - 90*86400000);
-      if (e.eventType === "session" || e.eventType === "open") return Response.json({ ok: true });
+      if (["session","open","six_seven"].includes(e.eventType)) return Response.json({ ok: true });
       this.sql.exec(`INSERT INTO usage_daily
         (day,source,outcome,reason,method,operations,problems,multi_operations,ai_attempts,duration_ms)
         VALUES (?,?,?,?,?,1,?,?,?,?)
@@ -4816,7 +4816,13 @@ export class CalcUsageStats {
       const events = [...this.sql.exec(
         "SELECT occurred_at,day,event_type,device_type,device_hash,device_number,source,outcome,reason,method,problems,ai_attempts,duration_ms FROM usage_events WHERE day >= date('now', ?) ORDER BY occurred_at DESC LIMIT 200",
         `-${days - 1} days`)];
-      return Response.json({ rows, events });
+      const sixSevenByDay = [...this.sql.exec(
+        "SELECT day, COUNT(*) AS n FROM usage_events WHERE event_type='six_seven' AND day >= date('now', ?) GROUP BY day ORDER BY day DESC",
+        `-${days - 1} days`)];
+      const sixSevenByDevice = [...this.sql.exec(
+        "SELECT device_type,device_number,device_hash,COUNT(*) AS n,MAX(occurred_at) AS last_at FROM usage_events WHERE event_type='six_seven' AND day >= date('now', ?) GROUP BY device_hash,device_type,device_number ORDER BY n DESC",
+        `-${days - 1} days`)];
+      return Response.json({ rows, events, sixSevenByDay, sixSevenByDevice });
     }
     return Response.json({ ok: false }, { status: 404 });
   }
@@ -4850,13 +4856,13 @@ async function calcReportAuthorized(request, env) {
   const expected = env.CALC_REPORT_TOKEN_SHA256 || CALC_REPORT_TOKEN_SHA256;
   return (await sha256Hex(token)) === expected;
 }
-function summarizeCalcRows(rows, events = []) {
+function summarizeCalcRows(rows, events = [], sixSevenAgg = {}) {
   const byDay = {};
   for (const r of rows) {
     const d = byDay[r.day] ||= { day: r.day, operations: 0, success: 0, failure: 0,
       incomplete: 0, camera: 0, album: 0, unknownSource: 0, problems: 0, multiOperations: 0,
       aiOperations: 0, cacheOperations: 0, localOperations: 0, aiAttempts: 0,
-      durationMs: 0, incompleteDurationMs: 0, failureDurationMs: 0, failureReasons: {}, incompleteReasons: {} };
+      durationMs: 0, incompleteDurationMs: 0, failureDurationMs: 0, sixSeven: 0, failureReasons: {}, incompleteReasons: {} };
     d.operations += r.operations; d.problems += r.problems;
     d.multiOperations += r.multi_operations; d.aiAttempts += r.ai_attempts;
     d.durationMs += r.duration_ms;
@@ -4879,6 +4885,13 @@ function summarizeCalcRows(rows, events = []) {
     else if (r.method === "cache") d.cacheOperations += r.operations;
     else if (r.method === "local") d.localOperations += r.operations;
   }
+  for (const r of (sixSevenAgg.byDay || [])) {
+    const d = byDay[r.day] ||= { day: r.day, operations: 0, success: 0, failure: 0,
+      incomplete: 0, camera: 0, album: 0, unknownSource: 0, problems: 0, multiOperations: 0,
+      aiOperations: 0, cacheOperations: 0, localOperations: 0, aiAttempts: 0,
+      durationMs: 0, incompleteDurationMs: 0, failureDurationMs: 0, sixSeven: 0, failureReasons: {}, incompleteReasons: {} };
+    d.sixSeven += r.n;
+  }
   const days = Object.values(byDay).sort((a, b) => b.day.localeCompare(a.day)).map(d => ({
     ...d,
     successRatePercent: d.operations ? Math.round(1000 * d.success / d.operations) / 10 : null,
@@ -4895,7 +4908,7 @@ function summarizeCalcRows(rows, events = []) {
       status: d.aiOperations >= CALC_DAILY_CAP ? "reached" : d.aiOperations >= CALC_DAILY_CAP * .8 ? "near" : "ok" },
   }));
   const totals = days.reduce((t, d) => {
-    for (const k of ["operations","success","failure","incomplete","abandoned","unableToComplete","incompleteTotal","incompleteDurationMs","failureDurationMs","camera","album","problems","multiOperations","aiOperations","cacheOperations","localOperations","aiAttempts","estimatedCostSar"]) t[k] = Math.round(((t[k] || 0) + d[k]) * 100) / 100;
+    for (const k of ["operations","success","failure","incomplete","sixSeven","abandoned","unableToComplete","incompleteTotal","incompleteDurationMs","failureDurationMs","camera","album","problems","multiOperations","aiOperations","cacheOperations","localOperations","aiAttempts","estimatedCostSar"]) t[k] = Math.round(((t[k] || 0) + d[k]) * 100) / 100;
     for (const [k, v] of Object.entries(d.failureReasons)) t.failureReasons[k] = (t.failureReasons[k] || 0) + v;
     for (const [k, v] of Object.entries(d.incompleteReasons)) t.incompleteReasons[k] = (t.incompleteReasons[k] || 0) + v;
     return t;
@@ -4928,10 +4941,11 @@ function summarizeCalcRows(rows, events = []) {
   for (const e of recentEvents) {
     const d = byDevice[e.deviceKey] ||= { deviceType:e.deviceType, deviceNumber:e.deviceNumber,
       deviceLabel:e.deviceLabel,
-      events:0, solverOperations:0, success:0, failure:0, incomplete:0, incompleteDurationMs:0,
+      events:0, solverOperations:0, success:0, failure:0, incomplete:0, incompleteDurationMs:0, sixSeven:0,
       sessions:0, solverDurationMs:0, sessionDurationMs:0 };
     d.events++;
-    if (e.eventType === "open") { d.sessions++; sessionCount++; }
+    if (e.eventType === "six_seven") { d.sixSeven++; }
+    else if (e.eventType === "open") { d.sessions++; sessionCount++; }
     else if (e.eventType === "session") { d.sessionDurationMs += e.durationMs;
       sessionDurationMs += e.durationMs; }
     else { d.solverOperations++; d.solverDurationMs += e.durationMs;
@@ -4939,6 +4953,15 @@ function summarizeCalcRows(rows, events = []) {
       else if (e.outcome === "incomplete") { d.incomplete++; d.incompleteDurationMs += e.durationMs; }
       else d.failure++;
       solverEventCount++; solverDurationMs += e.durationMs; }
+  }
+  for (const r of (sixSevenAgg.byDevice || [])) {
+    const key = r.device_hash || (r.device_type + ":unknown");
+    const d = byDevice[key] ||= { deviceType:r.device_type, deviceNumber:r.device_number || 0,
+      deviceLabel:(deviceLabels[r.device_type] || r.device_type) + (r.device_number ? " #" + r.device_number : " (قبل تمييز الأجهزة)"),
+      events:0, solverOperations:0, success:0, failure:0, incomplete:0, incompleteDurationMs:0, sixSeven:0,
+      sessions:0, solverDurationMs:0, sessionDurationMs:0 };
+    d.sixSeven = r.n; d.lastSixSevenAt = new Date(r.last_at).toISOString();
+    d.lastSixSevenRiyadh = fmtRiyadh(r.last_at);
   }
   const devices = Object.values(byDevice).map(d => ({ ...d,
     averageSolverDurationSeconds: d.solverOperations ? Math.round(d.solverDurationMs/d.solverOperations/100)/10 : null,
@@ -4950,6 +4973,7 @@ function summarizeCalcRows(rows, events = []) {
     solverOperations: solverEventCount,
     averageSolverDurationSeconds: solverEventCount ? Math.round(solverDurationMs/solverEventCount/100)/10 : null,
     sessions: sessionCount,
+    sixSeven: totals.sixSeven || 0,
     totalSessionDurationSeconds: Math.round(sessionDurationMs/100)/10,
     averageSessionDurationSeconds: sessionCount ? Math.round(sessionDurationMs/sessionCount/100)/10 : null,
     note: "Solver duration is time to finish a camera/album solve. Session duration is visible time in the calculator, recorded on open, with visible-duration chunks sent periodically and on hide/close. Devices carry only an anonymous random ID, hashed server-side and labelled per type (iPhone #1, iPhone #2, ...).",
@@ -4965,8 +4989,8 @@ function summarizeCalcRows(rows, events = []) {
 async function getCalcReport(env, days = 14) {
   const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
   const res = await stub.fetch(`https://calc-usage/report?days=${days}`);
-  const { rows, events } = await res.json();
-  return summarizeCalcRows(rows, events || []);
+  const { rows, events, sixSevenByDay, sixSevenByDevice } = await res.json();
+  return summarizeCalcRows(rows, events || [], { byDay: sixSevenByDay || [], byDevice: sixSevenByDevice || [] });
 }
 const CALC_REPORT_PAGE = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير استخدام الحاسبة</title>
@@ -4980,15 +5004,15 @@ const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء ال�
 document.getElementById('b').onclick=async()=>{const o=document.getElementById('o');o.textContent='جارٍ التحميل…';
 try{const r=await fetch('/calc-usage-login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('t').value,days:14})});
 if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error==='LOCKED'?'تم القفل مؤقتًا بعد محاولات خاطئة، حاول بعد 15 دقيقة':'رمز PIN غير صحيح')}const d=await r.json();const t=d.totals;
-let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nغير المكتملة (المجموع): '+(t.incompleteTotal||0)+'\\n- أغلقها/ألغاها المستخدم قبل الحل: '+(t.abandoned||0)+'\\n- تعذر حلها (فشل الخدمة): '+(t.unableToComplete||0)+'\\nمدة الانتظار قبل الإغلاق/الإلغاء: المجموع '+(t.incompleteWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.incompleteWaitAverageSeconds??'—')+' ثانية\\nمدة الانتظار قبل تعذر الحل: المجموع '+(t.unableWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.unableWaitAverageSeconds??'—')+' ثانية\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب عدم الاكتمال (إغلاق/إلغاء):\\n';
+let x='آخر 14 يومًا\\nاستخدام كود 67 المضحك: '+(t.sixSeven||0)+' مرة\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nغير المكتملة (المجموع): '+(t.incompleteTotal||0)+'\\n- أغلقها/ألغاها المستخدم قبل الحل: '+(t.abandoned||0)+'\\n- تعذر حلها (فشل الخدمة): '+(t.unableToComplete||0)+'\\nمدة الانتظار قبل الإغلاق/الإلغاء: المجموع '+(t.incompleteWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.incompleteWaitAverageSeconds??'—')+' ثانية\\nمدة الانتظار قبل تعذر الحل: المجموع '+(t.unableWaitTotalSeconds||0)+' ثانية، المتوسط '+(t.unableWaitAverageSeconds??'—')+' ثانية\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب عدم الاكتمال (إغلاق/إلغاء):\\n';
 for(const [k,v] of Object.entries(t.incompleteReasons||{}))x+='- '+(labels[k]||k)+': '+v+'\\n';
 x+='\\nأسباب تعذر الحل (الفشل):\\n';
 for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
 const ds=d.durationSummary||{};x+='\\nالمدة:\\n- متوسط مدة عملية الحل: '+(ds.averageSolverDurationSeconds??'—')+' ثانية ('+(ds.solverOperations||0)+' عملية)\\n- جلسات الاستخدام: '+(ds.sessions||0)+'، متوسط مدة الجلسة: '+(ds.averageSessionDurationSeconds??'—')+' ثانية، المجموع: '+(ds.totalSessionDurationSeconds||0)+' ثانية\\n\\nالأجهزة ('+(d.deviceCount||0)+'):\\n';
-for(const dev of (d.devices||[]))x+='- '+dev.deviceLabel+': '+dev.solverOperations+' عملية حل (ناجحة '+(dev.success||0)+'، غير مكتملة/أغلقها المستخدم '+(dev.incomplete||0)+'، تعذر حلها '+(dev.failure||0)+'، متوسط الانتظار قبل الإغلاق '+(dev.incompleteWaitAverageSeconds??'—')+' ث)'، '+dev.sessions+' جلسة، متوسط الحل '+(dev.averageSolverDurationSeconds??'—')+' ث، متوسط الجلسة '+(dev.averageSessionDurationSeconds??'—')+' ث\\n';
+for(const dev of (d.devices||[]))x+='- '+dev.deviceLabel+': '+dev.solverOperations+' عملية حل، كود 67 المضحك '+(dev.sixSeven||0)+' مرة'+(dev.lastSixSevenRiyadh?' (آخر مرة '+dev.lastSixSevenRiyadh+')':'')+' (ناجحة '+(dev.success||0)+'، غير مكتملة/أغلقها المستخدم '+(dev.incomplete||0)+'، تعذر حلها '+(dev.failure||0)+'، متوسط الانتظار قبل الإغلاق '+(dev.incompleteWaitAverageSeconds??'—')+' ث)'، '+dev.sessions+' جلسة، متوسط الحل '+(dev.averageSolverDurationSeconds??'—')+' ث، متوسط الجلسة '+(dev.averageSessionDurationSeconds??'—')+' ث\\n';
 x+='\\nأحدث الاستخدامات (بتوقيت الرياض):\\n';
-for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':ev.outcome==='incomplete'?'غير مكتمل ('+(labels[ev.reason]||ev.reason)+')':'تعذر حله ('+(labels[ev.reason]||ev.reason)+')'))+' | '+(ev.outcome==='incomplete'?'انتظر '+ev.durationSeconds+' ثانية قبل الإغلاق':'المدة '+ev.durationSeconds+' ثانية')+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
-x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، غير مكتملة '+(day.incompleteTotal||0)+' (أغلقها المستخدم '+(day.abandoned||0)+'، تعذر حلها '+(day.unableToComplete||0)+')، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
+for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='six_seven'?'استخدام كود 67 المضحك':ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':ev.outcome==='incomplete'?'غير مكتمل ('+(labels[ev.reason]||ev.reason)+')':'تعذر حله ('+(labels[ev.reason]||ev.reason)+')'))+' | '+(ev.outcome==='incomplete'?'انتظر '+ev.durationSeconds+' ثانية قبل الإغلاق':'المدة '+ev.durationSeconds+' ثانية')+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
+x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': كود 67 المضحك '+(day.sixSeven||0)+' مرة، '+day.operations+' عملية، نجاح '+day.success+'، غير مكتملة '+(day.incompleteTotal||0)+' (أغلقها المستخدم '+(day.abandoned||0)+'، تعذر حلها '+(day.unableToComplete||0)+')، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
 o.textContent=x;}catch(e){o.textContent=e.message}};
 </script></body></html>`;
 
@@ -5007,17 +5031,17 @@ export default {
       const clean = {
         occurredAt: Date.now(),
         day: riyadhDay(),
-        eventType: ["session","open"].includes(e.eventType) ? e.eventType : "solver",
+        eventType: ["session","open","six_seven"].includes(e.eventType) ? e.eventType : "solver",
         deviceType: calcDeviceType(request, e.deviceType),
         deviceHash: /^[A-Za-z0-9-]{16,64}$/.test(String(e.deviceId || ""))
           ? await sha256Hex("calc-device:" + e.deviceId) : "",
-        source: ["session","open"].includes(e.eventType) ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
-        outcome: ["session","open"].includes(e.eventType) ? "" : (["success","incomplete"].includes(e.outcome) ? e.outcome : "failure"),
-        reason: ["session","open"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error","user_closed","cancelled","app_hidden","page_closed"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : e.outcome === "incomplete" ? "user_closed" : "unknown")),
-        method: ["session","open"].includes(e.eventType) ? "" : (["ai", "cache", "local"].includes(e.method) ? e.method : "ai"),
+        source: ["session","open","six_seven"].includes(e.eventType) ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
+        outcome: ["session","open","six_seven"].includes(e.eventType) ? "" : (["success","incomplete"].includes(e.outcome) ? e.outcome : "failure"),
+        reason: ["session","open","six_seven"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error","user_closed","cancelled","app_hidden","page_closed"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : e.outcome === "incomplete" ? "user_closed" : "unknown")),
+        method: ["session","open","six_seven"].includes(e.eventType) ? "" : (["ai", "cache", "local"].includes(e.method) ? e.method : "ai"),
         problemCount: Math.min(50, Math.max(0, parseInt(e.problemCount, 10) || 0)),
         aiAttempts: Math.min(10, Math.max(0, parseInt(e.aiAttempts, 10) || 0)),
-        durationMs: Math.min(["session","open"].includes(e.eventType) ? 43200000 : 900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
+        durationMs: Math.min(["session","open","six_seven"].includes(e.eventType) ? 43200000 : 900000, Math.max(0, parseInt(e.durationMs, 10) || 0)),
       };
       const stub = env.CALC_USAGE.get(env.CALC_USAGE.idFromName("sultancalc"));
       await stub.fetch("https://calc-usage/event", { method: "POST", body: JSON.stringify(clean) });
