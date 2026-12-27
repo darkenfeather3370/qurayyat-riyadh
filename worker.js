@@ -4854,13 +4854,20 @@ function summarizeCalcRows(rows, events = []) {
   const byDay = {};
   for (const r of rows) {
     const d = byDay[r.day] ||= { day: r.day, operations: 0, success: 0, failure: 0,
-      camera: 0, album: 0, unknownSource: 0, problems: 0, multiOperations: 0,
+      incomplete: 0, camera: 0, album: 0, unknownSource: 0, problems: 0, multiOperations: 0,
       aiOperations: 0, cacheOperations: 0, localOperations: 0, aiAttempts: 0,
-      durationMs: 0, failureReasons: {} };
+      durationMs: 0, failureReasons: {}, incompleteReasons: {} };
     d.operations += r.operations; d.problems += r.problems;
     d.multiOperations += r.multi_operations; d.aiAttempts += r.ai_attempts;
     d.durationMs += r.duration_ms;
-    if (r.outcome === "success") d.success += r.operations; else {
+    if (r.outcome === "success") d.success += r.operations;
+    else if (r.outcome === "incomplete") {
+      // User waited, then closed/cancelled/left before a result.
+      d.incomplete += r.operations;
+      const reason = r.reason || "user_closed";
+      d.incompleteReasons[reason] = (d.incompleteReasons[reason] || 0) + r.operations;
+    } else {
+      // Service could not complete the solve (unable to solve).
       d.failure += r.operations;
       const reason = r.reason || "unknown";
       d.failureReasons[reason] = (d.failureReasons[reason] || 0) + r.operations;
@@ -4875,6 +4882,8 @@ function summarizeCalcRows(rows, events = []) {
   const days = Object.values(byDay).sort((a, b) => b.day.localeCompare(a.day)).map(d => ({
     ...d,
     successRatePercent: d.operations ? Math.round(1000 * d.success / d.operations) / 10 : null,
+    abandoned: d.incomplete, unableToComplete: d.failure,
+    incompleteTotal: d.incomplete + d.failure,
     averageDurationSeconds: d.operations ? Math.round(d.durationMs / d.operations / 100) / 10 : null,
     estimatedCostSar: Math.round(d.aiAttempts * CALC_EST_COST_SAR_PER_AI_ATTEMPT * 100) / 100,
     quota: { aiOperations: d.aiOperations, dailyCap: CALC_DAILY_CAP,
@@ -4882,10 +4891,11 @@ function summarizeCalcRows(rows, events = []) {
       status: d.aiOperations >= CALC_DAILY_CAP ? "reached" : d.aiOperations >= CALC_DAILY_CAP * .8 ? "near" : "ok" },
   }));
   const totals = days.reduce((t, d) => {
-    for (const k of ["operations","success","failure","camera","album","problems","multiOperations","aiOperations","cacheOperations","localOperations","aiAttempts","estimatedCostSar"]) t[k] = Math.round(((t[k] || 0) + d[k]) * 100) / 100;
+    for (const k of ["operations","success","failure","incomplete","abandoned","unableToComplete","incompleteTotal","camera","album","problems","multiOperations","aiOperations","cacheOperations","localOperations","aiAttempts","estimatedCostSar"]) t[k] = Math.round(((t[k] || 0) + d[k]) * 100) / 100;
     for (const [k, v] of Object.entries(d.failureReasons)) t.failureReasons[k] = (t.failureReasons[k] || 0) + v;
+    for (const [k, v] of Object.entries(d.incompleteReasons)) t.incompleteReasons[k] = (t.incompleteReasons[k] || 0) + v;
     return t;
-  }, { failureReasons: {} });
+  }, { failureReasons: {}, incompleteReasons: {} });
   const deviceLabels = { iphone:"iPhone", ipad:"iPad", android_phone:"Android (جوال)",
     android_tablet:"Android (لوحي)", windows:"Windows", mac:"Mac", chromeos:"ChromeOS",
     linux:"Linux", other:"أخرى" };
@@ -4910,12 +4920,16 @@ function summarizeCalcRows(rows, events = []) {
   for (const e of recentEvents) {
     const d = byDevice[e.deviceKey] ||= { deviceType:e.deviceType, deviceNumber:e.deviceNumber,
       deviceLabel:e.deviceLabel,
-      events:0, solverOperations:0, sessions:0, solverDurationMs:0, sessionDurationMs:0 };
+      events:0, solverOperations:0, success:0, failure:0, incomplete:0,
+      sessions:0, solverDurationMs:0, sessionDurationMs:0 };
     d.events++;
     if (e.eventType === "open") { d.sessions++; sessionCount++; }
     else if (e.eventType === "session") { d.sessionDurationMs += e.durationMs;
       sessionDurationMs += e.durationMs; }
     else { d.solverOperations++; d.solverDurationMs += e.durationMs;
+      if (e.outcome === "success") d.success++;
+      else if (e.outcome === "incomplete") d.incomplete++;
+      else d.failure++;
       solverEventCount++; solverDurationMs += e.durationMs; }
   }
   const devices = Object.values(byDevice).map(d => ({ ...d,
@@ -4952,17 +4966,19 @@ const CALC_REPORT_PAGE = `<!doctype html><html lang="ar" dir="rtl"><meta charset
 <button id="b" style="width:100%;padding:14px;margin:12px 0;border:0;border-radius:12px;background:#facc15;font-weight:800">عرض التقرير</button>
 <pre id="o" style="white-space:pre-wrap;background:#1e293b;padding:16px;border-radius:16px;line-height:1.8"></pre>
 <script>
-const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء المهلة',network:'الشبكة',incomplete:'حل غير مكتمل',bad_response:'رد غير صالح',not_configured:'الخدمة غير مهيأة',service_error:'خطأ خدمة',unknown:'غير معروف'};
+const labels={quota:'تجاوز الحد/الحصة',timeout:'انتهاء المهلة',network:'الشبكة',incomplete:'رد حل غير مكتمل',bad_response:'رد غير صالح',not_configured:'الخدمة غير مهيأة',service_error:'خطأ خدمة',unknown:'غير معروف',user_closed:'أغلقها المستخدم قبل الحل',cancelled:'ألغاها المستخدم/اختار صورة أخرى',app_hidden:'خرج من التطبيق أثناء الانتظار',page_closed:'أغلق الصفحة/التطبيق أثناء الانتظار'};
 document.getElementById('b').onclick=async()=>{const o=document.getElementById('o');o.textContent='جارٍ التحميل…';
 try{const r=await fetch('/calc-usage-login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('t').value,days:14})});
 if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error==='LOCKED'?'تم القفل مؤقتًا بعد محاولات خاطئة، حاول بعد 15 دقيقة':'رمز PIN غير صحيح')}const d=await r.json();const t=d.totals;
-let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nالفاشلة: '+t.failure+'\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب الفشل:\\n';
+let x='آخر 14 يومًا\\nالعمليات: '+t.operations+'\\nالناجحة: '+t.success+'\\nغير المكتملة (المجموع): '+(t.incompleteTotal||0)+'\\n- أغلقها/ألغاها المستخدم قبل الحل: '+(t.abandoned||0)+'\\n- تعذر حلها (فشل الخدمة): '+(t.unableToComplete||0)+'\\nمن الكاميرا: '+t.camera+'\\nمن الألبوم: '+t.album+'\\nالمسائل المحلولة: '+t.problems+'\\nعمليات متعددة المسائل: '+t.multiOperations+'\\nالتكلفة التقديرية: '+t.estimatedCostSar+' ريال\\n\\nأسباب عدم الاكتمال (إغلاق/إلغاء):\\n';
+for(const [k,v] of Object.entries(t.incompleteReasons||{}))x+='- '+(labels[k]||k)+': '+v+'\\n';
+x+='\\nأسباب تعذر الحل (الفشل):\\n';
 for(const [k,v] of Object.entries(t.failureReasons))x+='- '+(labels[k]||k)+': '+v+'\\n';
 const ds=d.durationSummary||{};x+='\\nالمدة:\\n- متوسط مدة عملية الحل: '+(ds.averageSolverDurationSeconds??'—')+' ثانية ('+(ds.solverOperations||0)+' عملية)\\n- جلسات الاستخدام: '+(ds.sessions||0)+'، متوسط مدة الجلسة: '+(ds.averageSessionDurationSeconds??'—')+' ثانية، المجموع: '+(ds.totalSessionDurationSeconds||0)+' ثانية\\n\\nالأجهزة ('+(d.deviceCount||0)+'):\\n';
-for(const dev of (d.devices||[]))x+='- '+dev.deviceLabel+': '+dev.solverOperations+' عملية حل، '+dev.sessions+' جلسة، متوسط الحل '+(dev.averageSolverDurationSeconds??'—')+' ث، متوسط الجلسة '+(dev.averageSessionDurationSeconds??'—')+' ث\\n';
+for(const dev of (d.devices||[]))x+='- '+dev.deviceLabel+': '+dev.solverOperations+' عملية حل (ناجحة '+(dev.success||0)+'، غير مكتملة/أغلقها المستخدم '+(dev.incomplete||0)+'، تعذر حلها '+(dev.failure||0)+')، '+dev.sessions+' جلسة، متوسط الحل '+(dev.averageSolverDurationSeconds??'—')+' ث، متوسط الجلسة '+(dev.averageSessionDurationSeconds??'—')+' ث\\n';
 x+='\\nأحدث الاستخدامات (بتوقيت الرياض):\\n';
-for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':'فاشل'))+' | المدة '+ev.durationSeconds+' ثانية'+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
-x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، فشل '+day.failure+'، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
+for(const ev of (d.recentEvents||[]).slice(0,50))x+='- '+ev.dateTimeRiyadh+' | '+ev.deviceLabel+' | '+(ev.eventType==='open'?'فتح الحاسبة':ev.eventType==='session'?'جلسة استخدام':'حل '+(ev.source==='camera'?'بالكاميرا':ev.source==='album'?'من الألبوم':'')+' '+(ev.outcome==='success'?'ناجح':ev.outcome==='incomplete'?'غير مكتمل ('+(labels[ev.reason]||ev.reason)+')':'تعذر حله ('+(labels[ev.reason]||ev.reason)+')'))+' | المدة '+ev.durationSeconds+' ثانية'+(ev.problems?' | '+ev.problems+' مسألة':'')+'\\n';
+x+='\\nاليوميات:\\n';for(const day of d.days)x+=day.day+': '+day.operations+' عملية، نجاح '+day.success+'، غير مكتملة '+(day.incompleteTotal||0)+' (أغلقها المستخدم '+(day.abandoned||0)+'، تعذر حلها '+(day.unableToComplete||0)+')، كاميرا '+day.camera+'، ألبوم '+day.album+'، مسائل '+day.problems+'، حصة '+day.quota.aiOperations+'/'+day.quota.dailyCap+'\\n';
 o.textContent=x;}catch(e){o.textContent=e.message}};
 </script></body></html>`;
 
@@ -4986,8 +5002,8 @@ export default {
         deviceHash: /^[A-Za-z0-9-]{16,64}$/.test(String(e.deviceId || ""))
           ? await sha256Hex("calc-device:" + e.deviceId) : "",
         source: ["session","open"].includes(e.eventType) ? "" : (["camera", "album"].includes(e.source) ? e.source : "unknown"),
-        outcome: ["session","open"].includes(e.eventType) ? "" : (e.outcome === "success" ? "success" : "failure"),
-        reason: ["session","open"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : "unknown")),
+        outcome: ["session","open"].includes(e.eventType) ? "" : (["success","incomplete"].includes(e.outcome) ? e.outcome : "failure"),
+        reason: ["session","open"].includes(e.eventType) ? "" : (["quota","timeout","network","incomplete","bad_response","not_configured","service_error","user_closed","cancelled","app_hidden","page_closed"].includes(e.reason) ? e.reason : (e.outcome === "success" ? "" : e.outcome === "incomplete" ? "user_closed" : "unknown")),
         method: ["session","open"].includes(e.eventType) ? "" : (["ai", "cache", "local"].includes(e.method) ? e.method : "ai"),
         problemCount: Math.min(50, Math.max(0, parseInt(e.problemCount, 10) || 0)),
         aiAttempts: Math.min(10, Math.max(0, parseInt(e.aiAttempts, 10) || 0)),
