@@ -37,12 +37,14 @@ a.btn,button.btn{display:block;width:100%;text-align:center;background:#fff;colo
 .error{background:rgba(0,0,0,.28);border-radius:14px;padding:14px;margin-top:14px;line-height:1.9;text-align:center}
 .hidden{display:none!important}
 .lastsearch{text-align:center;opacity:.9;font-size:13px;margin-top:12px}
+.copyright{text-align:center;font-size:12px;line-height:1.8;color:#cbd5e1;margin-top:16px;padding:12px 6px 2px;border-top:1px solid rgba(255,255,255,.16)}
 </style>
 </head>
 <body>
 <img class="logo" src="icons/logo.jpg" alt="DARKEN FEATHER">
 <div id="quota" class="quota" role="alert"></div>
 <main id="cards"></main>
+<footer class="copyright">© ٢٠٢٦م / ١٤٤٨هـ سلطان جهيم الرويلي — DARKEN FEATHER. جميع الحقوق محفوظة، ويُمنع نسخ هذا البرنامج أو إعادة نشره أو استخدامه تجاريًا دون إذن كتابي من المالك.</footer>
 <script src="config.js"></script>
 <script>
 const MODES=[
@@ -51,6 +53,8 @@ const MODES=[
  {id:"bus",title:"🚌 الحافلة",route:"القريات ← الرياض"}
 ];
 const fmtDate=new Intl.DateTimeFormat("ar-SA-u-ca-gregory",{timeZone:"Asia/Riyadh",weekday:"long",day:"numeric",month:"long",year:"numeric"});
+const fmtHijri=new Intl.DateTimeFormat("ar-SA-u-ca-islamic-umalqura",{timeZone:"Asia/Riyadh",day:"numeric",month:"long",year:"numeric"});
+function fmtDual(d){return fmtDate.format(d)+" · "+fmtHijri.format(d)}
 function fmtTime(iso){const d=new Date(iso);let h=+new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Riyadh",hour:"numeric",hour12:false}).format(d);const m=new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Riyadh",minute:"2-digit"}).format(d);const suf=h<12?"صباحًا":"مساءً";h=h%12||12;return `${h}:${m} ${suf}`}
 function duration(a,b){if(!a||!b)return"—";let mins=Math.round((new Date(b)-new Date(a))/60000);const h=Math.floor(mins/60),m=mins%60;return h?`${h} ساعة${m?` و${m} دقيقة`:""}`:`${m} دقيقة`}
 function esc(s){return String(s??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -71,7 +75,7 @@ function showTrip(mode,trip){
  const body=document.querySelector(`#card-${mode.id} .body`);
  body.innerHTML=`
   <div class="rows">
-   <div class="cell"><small>التاريخ</small><strong>${esc(fmtDate.format(new Date(trip.departure)))}</strong></div>
+   <div class="cell"><small>التاريخ</small><strong>${esc(fmtDual(new Date(trip.departure)))}</strong></div>
    <div class="cell"><small>السعر</small><strong class="price">${trip.price!=null?esc(Number(trip.price).toLocaleString("ar-SA"))+" ريال":"—"}</strong></div>
    <div class="cell"><small>المغادرة</small><strong>${esc(fmtTime(trip.departure))}</strong></div>
    <div class="cell"><small>الوصول</small><strong>${trip.arrival?esc(fmtTime(trip.arrival)):"—"}</strong></div>
@@ -81,11 +85,11 @@ function showTrip(mode,trip){
    <div class="cell"><small>المصدر</small><strong>${esc(trip.source)}</strong></div>
   </div>
   ${trip.url?`<a class="btn" href="${esc(trip.url)}" target="_blank" rel="noopener">فتح مصدر الحجز</a>`:""}
-  <div class="lastsearch">آخر بحث: ${esc(fmtDate.format(new Date()))} · ${esc(fmtTime(new Date().toISOString()))}</div>`;
+  <div class="lastsearch">آخر بحث: ${esc(fmtDual(new Date()))} · ${esc(fmtTime(new Date().toISOString()))}</div>`;
 }
 function showError(mode,msg){
  const body=document.querySelector(`#card-${mode.id} .body`);
- body.innerHTML=`<div class="error"><strong>يوجد عطل في المصدر</strong><br>${esc(msg)}</div><button class="btn" type="button">إعادة المحاولة</button><div class="lastsearch">آخر بحث: ${esc(fmtDate.format(new Date()))} · ${esc(fmtTime(new Date().toISOString()))}</div>`;
+ body.innerHTML=`<div class="error"><strong>يوجد عطل في المصدر</strong><br>${esc(msg)}</div><button class="btn" type="button">إعادة المحاولة</button><div class="lastsearch">آخر بحث: ${esc(fmtDual(new Date()))} · ${esc(fmtTime(new Date().toISOString()))}</div>`;
  body.querySelector("button").addEventListener("click",()=>load(mode));
 }
 async function load(mode){
